@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#a8ddef">
+<meta name="author" content="[Master Đạt]">
+<title>Chim Bay</title>
+<!--
+  Trò chơi: Chim Bay
+  Tác giả: [Master Đạt]
+  Năm: 2026
+-->
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; }
+  html, body {
+    width:100%; height:100%; overflow:hidden;
+    touch-action: none; user-select:none;
+    background:#9fd8ef;
+  }
+  canvas { display:block; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+let W, H, DPR;
+function resize() {
+  DPR = window.devicePixelRatio || 1;
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width = Math.floor(W * DPR);
+  canvas.height = Math.floor(H * DPR);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- Trạng thái ----------
+let state = 'start'; // start | playing | gameover
+let score = 0;
+let highScore = 0;
+
+// Cao điểm lưu trữ (chỉ hoạt động khi chạy trong artifact Claude; nếu không có thì bỏ qua)
+(async () => {
+  try {
+    const res = await window.storage.get('chimbay-highscore');
+    if (res && res.value) highScore = parseInt(res.value, 10) || 0;
+  } catch (e) { /* không có storage, bỏ qua */ }
+})();
+async function saveHighScore() {
+  try { await window.storage.set('chimbay-highscore', String(highScore)); } catch (e) {}
+}
+
+// ---------- Hằng số vật lý ----------
+const GRAVITY = 1300;       // px/s^2 (giảm để chim "lơ lửng" lâu hơn, dễ điều khiển)
+const JUMP_V  = -430;       // px/s
+const GROUND_H = 64;        // chiều cao mặt đất
+const PIPE_W = 60;          // độ rộng chướng ngại vật (cây tre)
+
+// ---------- Chim ----------
+const bird = { x:0, y:0, vy:0, r:18, rot:0 };
+function resetBird() {
+  bird.x = W * 0.26;
+  bird.y = H * 0.45;
+  bird.vy = 0;
+  bird.rot = 0;
+}
+
+// ---------- Chướng ngại vật ----------
+let pipes = [];
+let pipeTimer = 0;
+
+function getDifficulty() {
+  const speed    = Math.min(135 + score * 4, 300);
+  const gap      = Math.max(220 - score * 2, 155);
+  const interval = Math.max(1.85 - score * 0.015, 1.15);
+  return { speed, gap, interval };
+}
+
+// ---------- Nền cảnh ----------
+let clouds = [];
+let hills = [];
+
+function initBackground() {
+  clouds = [];
+  for (let i = 0; i < 5; i++) {
+    clouds.push({
+      x: Math.random() * W,
+      y: H * (0.08 + Math.random() * 0.28),
+      r: 18 + Math.random() * 26,
+      speed: 8 + Math.random() * 10
+    });
+  }
+  hills = [];
+  const hillW = W * 0.55;
+  for (let i = 0; i < 5; i++) {
+    hills.push({ x: i * hillW, h: H * (0.12 + Math.random() * 0.07) });
+  }
+}
+
+// ---------- Điều khiển ----------
+function jump() {
+  if (state === 'start') {
+    state = 'playing';
+    resetBird();
+    pipes = [];
+    pipeTimer = 0;
+    score = 0;
+  } else if (state === 'gameover') {
+    state = 'start';
+    resetBird();
+  } else if (state === 'playing') {
+    bird.vy = JUMP_V;
+  }
+}
+window.addEventListener('pointerdown', (e) => { e.preventDefault(); jump(); }, { passive:false });
+window.addEventListener('contextmenu', (e) => e.preventDefault());
+
+// ---------- Vòng lặp game ----------
+let lastTime = performance.now();
+function loop(now) {
+  const dt = Math.min((now - lastTime) / 1000, 0.033);
+  lastTime = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+function update(dt) {
+  // Mây luôn trôi nhẹ
+  for (const c of clouds) {
+    c.x -= c.speed * dt;
+    if (c.x < -c.r * 2) c.x = W + c.r * 2;
+  }
+
+  if (state !== 'playing') {
+    bird.rot = Math.sin(performance.now() / 350) * 0.08;
+    return;
+  }
+
+  const diff = getDifficulty();
+
+  // Vật lý chim
+  bird.vy += GRAVITY * dt;
+  bird.y += bird.vy * dt;
+  bird.rot = Math.max(-0.4, Math.min(1.2, bird.vy / 600));
+
+  // Đồi (parallax chậm)
+  const hillW = W * 0.55;
+  for (const h of hills) {
+    h.x -= diff.speed * 0.35 * dt;
+    if (h.x < -hillW) h.x += hills.length * hillW;
+  }
+
+  // Sinh chướng ngại vật mới
+  pipeTimer -= dt;
+  if (pipeTimer <= 0) {
+    pipeTimer = diff.interval;
+    const gap = diff.gap;
+    const minY = H * 0.10;
+    const maxY = H - GROUND_H - gap - H * 0.10;
+    const gapY = minY + Math.random() * Math.max(maxY - minY, 1);
+    pipes.push({ x: W + PIPE_W, gapY, gap, passed:false });
+  }
+
+  // Di chuyển + lọc chướng ngại vật
+  for (const p of pipes) p.x -= diff.speed * dt;
+  pipes = pipes.filter(p => p.x > -PIPE_W);
+
+  // Tính điểm
+  for (const p of pipes) {
+    if (!p.passed && p.x + PIPE_W < bird.x) {
+      p.passed = true;
+      score++;
+    }
+  }
+
+  // Va chạm đất / trần
+  if (bird.y + bird.r > H - GROUND_H || bird.y - bird.r < 0) {
+    gameOver();
+  }
+  // Va chạm chướng ngại vật
+  for (const p of pipes) {
+    if (bird.x + bird.r > p.x && bird.x - bird.r < p.x + PIPE_W) {
+      if (bird.y - bird.r < p.gapY || bird.y + bird.r > p.gapY + p.gap) {
+        gameOver();
+      }
+    }
+  }
+}
+
+function gameOver() {
+  if (state !== 'playing') return;
+  state = 'gameover';
+  if (score > highScore) {
+    highScore = score;
+    saveHighScore();
+  }
+}
+
+// ---------- Vẽ ----------
+function draw() {
+  // Nền trời
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#a8ddef');
+  sky.addColorStop(1, '#eaf7fb');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, W, H);
+
+  // Mặt trời
+  ctx.fillStyle = 'rgba(255,243,196,0.9)';
+  ctx.beginPath();
+  ctx.arc(W * 0.82, H * 0.14, Math.min(W, H) * 0.06, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Mây
+  ctx.fillStyle = 'rgba(255,255,250,0.85)';
+  for (const c of clouds) drawCloud(c.x, c.y, c.r);
+
+  // Đồi
+  ctx.fillStyle = '#bfe6a0';
+  const hillW = W * 0.55;
+  for (const h of hills) {
+    ctx.beginPath();
+    ctx.moveTo(h.x - hillW * 0.1, H - GROUND_H);
+    ctx.quadraticCurveTo(h.x + hillW * 0.5, H - GROUND_H - h.h, h.x + hillW * 1.1, H - GROUND_H);
+    ctx.fill();
+  }
+
+  // Chướng ngại vật (cây tre)
+  for (const p of pipes) drawBamboo(p);
+
+  // Mặt đất
+  ctx.fillStyle = '#cdab6c';
+  ctx.fillRect(0, H - GROUND_H, W, GROUND_H);
+  ctx.fillStyle = '#8fcb6e';
+  ctx.fillRect(0, H - GROUND_H, W, 10);
+
+  // Chim
+  drawBird();
+
+  // Giao diện
+  drawUI();
+}
+
+function drawCloud(x, y, r) {
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.arc(x + r * 0.8, y + r * 0.15, r * 0.7, 0, Math.PI * 2);
+  ctx.arc(x - r * 0.8, y + r * 0.15, r * 0.6, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawBamboo(p) {
+  const bottomY = p.gapY + p.gap;
+  drawBambooSegment(p.x, 0, p.gapY);
+  drawBambooSegment(p.x, bottomY, (H - GROUND_H) - bottomY);
+}
+
+function drawBambooSegment(x, yTop, height) {
+  if (height <= 0) return;
+  const w = PIPE_W;
+  const grad = ctx.createLinearGradient(x, 0, x + w, 0);
+  grad.addColorStop(0, '#a9d98a');
+  grad.addColorStop(0.5, '#dff2c4');
+  grad.addColorStop(1, '#8fbf6e');
+  ctx.fillStyle = grad;
+  ctx.fillRect(x, yTop, w, height);
+
+  // Các mắt tre
+  ctx.fillStyle = '#5e7d3f';
+  const spacing = 46;
+  const start = Math.ceil(yTop / spacing) * spacing;
+  for (let y = start; y < yTop + height; y += spacing) {
+    ctx.fillRect(x - 3, y - 3, w + 6, 6);
+  }
+}
+
+function drawBird() {
+  ctx.save();
+  ctx.translate(bird.x, bird.y);
+  ctx.rotate(bird.rot);
+
+  const flap = state === 'playing'
+    ? Math.sin(performance.now() / 75) * 0.55
+    : Math.sin(performance.now() / 320) * 0.3;
+
+  // Thân
+  ctx.fillStyle = '#ffc857';
+  ctx.beginPath();
+  ctx.ellipse(0, 0, bird.r, bird.r * 0.85, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Cánh
+  ctx.fillStyle = '#f4a623';
+  ctx.beginPath();
+  ctx.ellipse(-bird.r * 0.1, bird.r * 0.2 + flap * 4, bird.r * 0.6, bird.r * 0.35, flap, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Mắt
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.arc(bird.r * 0.4, -bird.r * 0.3, bird.r * 0.28, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#3a3a3a';
+  ctx.beginPath();
+  ctx.arc(bird.r * 0.5, -bird.r * 0.3, bird.r * 0.12, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Mỏ
+  ctx.fillStyle = '#e8703a';
+  ctx.beginPath();
+  ctx.moveTo(bird.r * 0.8, 0);
+  ctx.lineTo(bird.r * 1.45, bird.r * 0.15);
+  ctx.lineTo(bird.r * 0.8, bird.r * 0.32);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawUI() {
+  ctx.textAlign = 'center';
+  const topPad = Math.max(54, H * 0.08);
+
+  if (state === 'playing') {
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = 'rgba(80,60,20,0.35)';
+    ctx.lineWidth = 5;
+    ctx.font = 'bold 52px -apple-system, system-ui, sans-serif';
+    ctx.strokeText(score, W / 2, topPad);
+    ctx.fillText(score, W / 2, topPad);
+  }
+
+  if (state === 'start') {
+    ctx.fillStyle = 'rgba(40,60,30,0.32)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 34px -apple-system, system-ui, sans-serif';
+    ctx.fillText('CHIM BAY', W / 2, H * 0.35);
+    ctx.font = '20px -apple-system, system-ui, sans-serif';
+    ctx.fillText('Chạm màn hình để bắt đầu', W / 2, H * 0.43);
+    ctx.font = '17px -apple-system, system-ui, sans-serif';
+    ctx.fillText('Chạm liên tục để giữ chim bay lên', W / 2, H * 0.49);
+    if (highScore > 0) {
+      ctx.font = '18px -apple-system, system-ui, sans-serif';
+      ctx.fillText('Điểm cao nhất: ' + highScore, W / 2, H * 0.57);
+    }
+    ctx.font = '14px -apple-system, system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    ctx.fillText('[Master Đạt] · 2026', W / 2, H - 22);
+  }
+
+  if (state === 'gameover') {
+    ctx.fillStyle = 'rgba(40,30,20,0.45)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 30px -apple-system, system-ui, sans-serif';
+    ctx.fillText('Va vào chướng ngại!', W / 2, H * 0.35);
+    ctx.font = 'bold 28px -apple-system, system-ui, sans-serif';
+    ctx.fillText('Điểm: ' + score, W / 2, H * 0.45);
+    ctx.font = '19px -apple-system, system-ui, sans-serif';
+    ctx.fillText('Điểm cao nhất: ' + highScore, W / 2, H * 0.52);
+    ctx.font = '18px -apple-system, system-ui, sans-serif';
+    ctx.fillText('Chạm để chơi lại', W / 2, H * 0.62);
+  }
+}
+
+initBackground();
+resetBird();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
